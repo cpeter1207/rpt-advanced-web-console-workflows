@@ -1,6 +1,9 @@
 name: Console release
 on:
   workflow_call:
+    secrets:
+      IMAGE_BUILD_DISPATCH_TOKEN:
+        required: false
 permissions:
   checks: read
   contents: write
@@ -127,6 +130,7 @@ jobs:
           name: console-debian-release
           path: release-artifacts
       - name: Publish the verified Debian package and corresponding source
+        id: publication
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -136,3 +140,13 @@ jobs:
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --generate-notes --notes "The matching source is in rpt-advanced-console_${TAG#v}_source.tar.gz." \
             ./*.deb ./*_source.tar.gz release-manifest.json SHA256SUMS
+          read -r digest _ < <(sha256sum release-manifest.json)
+          printf 'manifest-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Notify the SD image builder
+        continue-on-error: true
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/dispatch-image-release@main
+        with:
+          repository: ${{ github.repository }}
+          tag: ${{ github.ref_name }}
+          manifest-sha256: ${{ steps.publication.outputs.manifest-sha256 }}
+          token: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
