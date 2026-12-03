@@ -1,0 +1,80 @@
+name: Required console quality
+on:
+  workflow_call:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  source:
+    uses: ./.github/workflows/preflight.yml
+  package:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-debian13-${{ matrix.arch }}:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build, install and smoke-test the console package on native Debian 13
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          dpkg-buildpackage -A -us -uc
+          set -- ../rpt-advanced-console_*_all.deb
+          test "$#" -eq 1
+          dpkg --install "$1"
+          python3 tests/test_console_package.py --installed
+  coverage:
+    name: Required production coverage
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-chrome:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Measure combined production coverage on Debian 13 amd64
+        env:
+          RPT_CONSOLE_BROWSER: /usr/bin/google-chrome
+        run: |
+          test "$(dpkg --print-architecture)" = amd64
+          . /etc/os-release
+          test "$VERSION_ID" = 13
+          google-chrome --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run coverage
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: console-production-coverage-debian13-amd64
+          path: |
+            coverage/combined.json
+            coverage/summary.json
+          if-no-files-found: error
+  gate:
+    name: Required source and package checks
+    if: always()
+    needs: [source, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require checks and both native package builds
+        env:
+          SOURCE: ${{ needs.source.result }}
+          PACKAGE: ${{ needs.package.result }}
+        run: test "$SOURCE" = success && test "$PACKAGE" = success

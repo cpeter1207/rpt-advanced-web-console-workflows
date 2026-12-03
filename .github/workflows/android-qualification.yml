@@ -1,0 +1,31 @@
+name: Android Chrome emulator qualification
+on:
+  workflow_call:
+    inputs:
+      android_native_ax:
+        description: Check the native Android Chrome accessibility hierarchy
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Require KVM on the disposable GitHub Linux runner
+        run: |
+          test -c /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - uses: cpeter1207/rpt-advanced-web-console-workflows/.github/actions/android@main
+        env:
+          RPT_ANDROID_NATIVE_AX: ${{ inputs.android_native_ax && '1' || '0' }}

@@ -1,0 +1,138 @@
+name: Console release
+on:
+  workflow_call:
+permissions:
+  checks: read
+  contents: write
+  packages: read
+  pull-requests: read
+concurrency:
+  group: console-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require an already verified main revision
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-~.][a-zA-Z0-9.]+)?$ ]]
+          commit=$(git rev-parse "$GITHUB_SHA^{commit}")
+          git merge-base --is-ancestor "$commit" "origin/$DEFAULT_BRANCH"
+          tree=$(git rev-parse "$commit^{tree}")
+          pulls=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" \
+            --jq ".[] | select(.merged_at != null and .base.ref == \"$DEFAULT_BRANCH\") | .head.sha")
+          for head in $pulls; do
+            head_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha)
+            test "$tree" = "$head_tree" || continue
+            if gh api "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.conclusion == "success") | .name] |
+                (index("quality / Required source and package checks") != null) and
+                (index("quality / Required production coverage") != null)' \
+              | grep -qx true; then
+              exit 0
+            fi
+          done
+          echo 'The tag must match a merged pull request that passed required quality.' >&2
+          exit 1
+  package:
+    needs: validate
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-debian13-amd64:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and verify the architecture-independent artifact
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$(dpkg --print-architecture)" = amd64
+          version=$(dpkg-parsechangelog -S Version)
+          test "v$(printf '%s' "$version" | tr '~' '-')" = "$TAG"
+          source_archive="rpt-advanced-console_${TAG#v}_source.tar.gz"
+          export RPT_CONSOLE_SOURCE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$source_archive"
+          DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage --build=full -us -uc
+          mkdir release-artifacts
+          source_package="rpt-advanced-console_$version"
+          test -s "../$source_package.dsc"
+          test -s "../$source_package.tar.xz"
+          dpkg-source -x "../$source_package.dsc" "$RUNNER_TEMP/console-source"
+          cmp package-lock.json "$RUNNER_TEMP/console-source/package-lock.json"
+          cmp COPYING "$RUNNER_TEMP/console-source/COPYING"
+          tar -C .. -czf "release-artifacts/$source_archive" "$source_package.dsc" "$source_package.tar.xz"
+          for package in ../rpt-advanced-console_*_all.deb; do
+            python3 tests/test_console_package.py "$package"
+            filename=$(basename "$package" | tr '~' '.')
+            cp "$package" "release-artifacts/$filename"
+          done
+      - uses: cpeter1207/rpt_advanced-workflows/.github/actions/image-release-manifest@main
+        with:
+          asset-directory: release-artifacts
+          repository: ${{ github.repository }}
+          tag: ${{ github.ref_name }}
+      - name: Checksum binary, source, and release manifest
+        run: |
+          cd release-artifacts
+          sha256sum -- ./*.deb ./*_source.tar.gz release-manifest.json > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: console-debian-release
+          path: release-artifacts/
+          if-no-files-found: error
+  verify-station-bar:
+    needs: package
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-chrome:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: console-debian-release
+          path: release-artifacts/
+      - name: Verify the Station bar served by the exact release package
+        env:
+          CI: 'true'
+          RPT_CONSOLE_BROWSER: /usr/bin/google-chrome
+        run: |
+          (cd release-artifacts && sha256sum --check SHA256SUMS)
+          dpkg-deb --extract release-artifacts/rpt-advanced-console_*_all.deb "$RUNNER_TEMP/console-binary"
+          export RPT_CONSOLE_STATIC_SITE="$RUNNER_TEMP/console-binary/usr/share/rpt-advanced-console/www"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run test:e2e -- --workers=1 test/browser/station-bar.spec.js
+  publish:
+    needs: [package, verify-station-bar]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: console-debian-release
+          path: release-artifacts
+      - name: Publish the verified Debian package and corresponding source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-artifacts
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --notes "The matching source is in rpt-advanced-console_${TAG#v}_source.tar.gz." \
+            ./*.deb ./*_source.tar.gz release-manifest.json SHA256SUMS

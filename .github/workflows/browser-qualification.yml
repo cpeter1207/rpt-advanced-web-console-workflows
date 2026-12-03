@@ -1,0 +1,94 @@
+name: Real browser qualification
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: linux, macos, ios, or android
+        type: string
+        required: true
+      android_native_ax:
+        description: Check the native Android Chrome accessibility hierarchy
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: real-console-browser-${{ inputs.target }}
+  cancel-in-progress: false
+jobs:
+  trusted-revision:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require a manual dispatch from the app main branch
+        env:
+          TARGET: ${{ inputs.target }}
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          test "$EVENT" = workflow_dispatch
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+          case "$TARGET" in linux|macos|ios|android) ;; *) exit 2 ;; esac
+  linux:
+    if: inputs.target == 'linux'
+    needs: trusted-revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        browser: [chrome, edge, firefox]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Use a temporary Docker credential store
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/rpt-console-docker.XXXXXX")
+          printf 'DOCKER_CONFIG=%s\n' "$directory" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          logout: false
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: cpeter1207/rpt-advanced-web-console-workflows/.github/actions/browser@main
+        with:
+          target: ${{ matrix.browser }}
+          image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-${{ matrix.browser }}:latest
+      - name: Remove this job's Docker credentials
+        if: always()
+        run: |
+          case "${DOCKER_CONFIG:-}" in
+            "$RUNNER_TEMP"/rpt-console-docker.*) rm -rf -- "$DOCKER_CONFIG" ;;
+          esac
+  apple:
+    if: inputs.target == 'macos' || inputs.target == 'ios'
+    needs: trusted-revision
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Enable Safari WebDriver on the Apple silicon runner
+        run: |
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          sudo -n /usr/bin/safaridriver --enable
+      - uses: cpeter1207/rpt-advanced-web-console-workflows/.github/actions/browser@main
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+        with:
+          target: ${{ inputs.target }}
+  android:
+    if: inputs.target == 'android'
+    needs: trusted-revision
+    uses: ./.github/workflows/android-qualification.yml
+    with:
+      android_native_ax: ${{ inputs.android_native_ax }}

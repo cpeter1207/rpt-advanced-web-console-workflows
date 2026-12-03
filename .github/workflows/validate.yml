@@ -1,0 +1,23 @@
+name: Validate console workflows
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Verify browser fixtures and identity checks
+        run: node --test tools/*.test.mjs
+      - name: Check shell launchers
+        run: shellcheck tools/*.sh containers/*.sh
+      - uses: raven-actions/actionlint@v2

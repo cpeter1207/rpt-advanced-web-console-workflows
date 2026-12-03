@@ -1,0 +1,23 @@
+name: Qualify a real browser
+description: Exercise the console in the selected desktop browser or iPhone simulator
+inputs:
+  target:
+    description: Browser or device runner name
+    required: true
+  image:
+    description: Linux browser image for Chrome, Edge or Firefox
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        tools="$GITHUB_ACTION_PATH/../../../tools"
+        if test -n "$IMAGE"; then
+          "$tools/run-desktop.sh" "$TARGET" "$GITHUB_WORKSPACE" "$IMAGE"
+        else
+          "$tools/run-device.sh" "$TARGET" "$GITHUB_WORKSPACE"
+        fi
