@@ -1,6 +1,11 @@
 name: Required console quality
 on:
   workflow_call:
+    inputs:
+      sharded-coverage:
+        description: Run the exact browser test inventory across two native AMD64 jobs
+        type: boolean
+        default: false
 permissions:
   contents: read
   packages: read
@@ -35,11 +40,16 @@ jobs:
           test "$#" -eq 1
           dpkg --install "$1"
           python3 tests/test_console_package.py --installed
-  coverage:
-    name: Required production coverage
+  browser-shards:
+    name: Browser coverage shard ${{ matrix.shard }}
+    if: inputs.sharded-coverage
     needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     container:
       image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-chrome:latest
       credentials:
@@ -49,7 +59,48 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Exercise browser workflows on Debian 13 amd64
+        env:
+          RPT_CONSOLE_BROWSER: /usr/bin/google-chrome
+          SHARD: ${{ matrix.shard }}
+        run: |
+          test "$(dpkg --print-architecture)" = amd64
+          . /etc/os-release
+          test "$VERSION_ID" = 13
+          google-chrome --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run coverage -- "--shard=$SHARD/2"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: console-browser-shard-${{ matrix.shard }}
+          path: coverage/shard-${{ matrix.shard }}/
+          if-no-files-found: error
+          retention-days: 7
+  coverage:
+    name: Required production coverage
+    if: always()
+    needs: [source, browser-shards]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/rpt-advanced-web-console-quality-chrome:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Require every selected coverage prerequisite
+        env:
+          SOURCE: ${{ needs.source.result }}
+          SHARDED: ${{ inputs.sharded-coverage }}
+          SHARDS: ${{ needs.browser-shards.result }}
+        run: |
+          test "$SOURCE" = success
+          if [ "$SHARDED" = true ]; then test "$SHARDS" = success; fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Measure combined production coverage on Debian 13 amd64
+        if: "!inputs.sharded-coverage"
         env:
           RPT_CONSOLE_BROWSER: /usr/bin/google-chrome
         run: |
@@ -59,6 +110,19 @@ jobs:
           google-chrome --version
           npm ci --ignore-scripts --no-audit --no-fund
           npm run coverage
+      - uses: actions/download-artifact@v8
+        if: inputs.sharded-coverage
+        with:
+          pattern: console-browser-shard-*
+          path: coverage/shards
+      - name: Prove exact browser-test partition and enforce combined production coverage
+        if: inputs.sharded-coverage
+        run: |
+          test "$(dpkg --print-architecture)" = amd64
+          . /etc/os-release
+          test "$VERSION_ID" = 13
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run coverage -- --merge-shards
       - uses: actions/upload-artifact@v7
         if: always()
         with:
